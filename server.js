@@ -251,5 +251,5 @@ http.createServer((req, res) => {
   if (req.method === "GET" && f) {
     return fs.readFile(path.join(__dirname, f), (err, data) => err ? send(res, 404, "Topilmadi", "text/plain") : send(res, 200, data, MIME[path.extname(f)] || "application/octet-stream"));
   }
-  send(res, 404, "Topilmadi", "text/plain");
+  send(res, 404, "Topildi", "text/plain");
 }).listen(PORT, () => console.log("Tilchi: http://localhost:" + PORT));
