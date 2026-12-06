@@ -3,7 +3,7 @@
    Avatar ovozi (ixtiyoriy, odamdek o‘zbek ovozi): AZURE_SPEECH_KEY=... AZURE_SPEECH_REGION=eastus [AZURE_VOICE=uz-UZ-MadinaNeural] node server.js
    (Yandex ham bor: YANDEX_API_KEY=... [YANDEX_VOICE] [YANDEX_LANG])
    Xabarlar (chat): faqat o‘zi obuna bo‘lgan foydalanuvchiga yozish mumkin; bloklash bor. Ma’lumot chats.json da saqlanadi. */
-const http = require("http"), https = require("https"), fs = require("fs"), path = require("path");
+const http = require("http"), https = require("https"), fs = require("fs"), path = require("path"), net = require("net"), tls = require("tls"), crypto = require("crypto");
 const PORT = process.env.PORT || 3000;
 const DB = path.join(__dirname, "users.json"), CDB = path.join(__dirname, "chats.json"), DDB = path.join(__dirname, "duels.json");
 const KEY = process.env.YANDEX_API_KEY || "";
@@ -39,6 +39,8 @@ function cleanAv(a) {
   const o = {}; if (!a || typeof a !== "object") return o;
   for (const k of ["skin", "shirt", "hc", "hatc"]) if (typeof a[k] === "string" && /^#[0-9a-f]{3,8}$/i.test(a[k])) o[k] = a[k];
   for (const k of ["eyes", "mouth", "hair", "glasses", "hat"]) if (typeof a[k] === "number" && a[k] >= 0 && a[k] < 50) o[k] = a[k];
+  if (typeof a.g === "number" && a.g >= 0 && a.g < 8) o.g = a.g;
+  if (typeof a.ph === "string" && /^data:image\/jpeg;base64,[A-Za-z0-9+\/=]{20,16000}$/.test(a.ph)) o.ph = a.ph;
   return o;
 }
 const hits = new Map();
@@ -65,7 +67,7 @@ const ytCache = new Map();
 const CORS = { "Access-Control-Allow-Origin": process.env.ALLOW_ORIGIN || "*" };
 function send(res, code, body, type) { res.writeHead(code, { "Content-Type": type || "application/json", "Cache-Control": "no-store", ...CORS }); res.end(body); }
 function readBody(req, res, cb) {
-  let b = ""; req.on("data", (c) => { b += c; if (b.length > 20000) req.destroy(); });
+  let b = ""; req.on("data", (c) => { b += c; if (b.length > 40000) req.destroy(); });
   req.on("end", () => { let d; try { d = JSON.parse(b); } catch (e) { return send(res, 400, '{"error":"json"}'); } cb(d); });
 }
 const auth = (d) => { const u = users[str(d.un, 40).trim()]; return u && u.tk === str(d.tk, 80) ? u : null; };
@@ -162,6 +164,85 @@ function duel(act, me, d, res) {
   send(res, 404, "{}");
 }
 
+/* ===== Email tasdiqlash kodi (Gmail SMTP, tashqi paketsiz) =====
+   Muhit o‘zgaruvchilari: SMTP_USER (Gmail manzil), SMTP_PASS (Gmail "App password", 16 belgi),
+   ixtiyoriy: SMTP_HOST (smtp.gmail.com), SMTP_PORT (465), SMTP_SECURE (1=SSL, 0=oddiy/STARTTLS), SMTP_FROM */
+const SM = { host: process.env.SMTP_HOST || "smtp.gmail.com", port: +(process.env.SMTP_PORT || 465), secure: process.env.SMTP_SECURE !== "0", user: process.env.SMTP_USER || "", pass: (process.env.SMTP_PASS || "").replace(/\s+/g, ""), from: process.env.SMTP_FROM || "" };
+const mailOn = () => !!(SM.user && SM.pass);
+function smtpSend(to, subject, text) {
+  return new Promise((resolve, reject) => {
+    let sock, buf = "", step = 0, done = false, waiter = null;
+    const fail = (e) => { if (done) return; done = true; try { sock.destroy(); } catch (x) {} reject(e instanceof Error ? e : new Error(String(e))); };
+    const timer = setTimeout(() => fail("timeout"), 20000);
+    const finish = () => { if (done) return; done = true; clearTimeout(timer); try { sock.end(); } catch (x) {} resolve(); };
+    const b64 = (t) => Buffer.from(t, "utf8").toString("base64");
+    const onData = (d) => {
+      buf += d.toString("utf8");
+      for (;;) {
+        const m = buf.match(/^(?:\d{3}-.*\r\n)*(\d{3}) .*\r\n/);
+        if (!m) break;
+        const reply = buf.slice(0, m[0].length); buf = buf.slice(m[0].length);
+        if (waiter) { const w = waiter; waiter = null; w(+m[1], reply); }
+      }
+    };
+    const expect = () => new Promise((r) => { waiter = (c, t) => r([c, t]); });
+    const cmd = async (line, ok) => { sock.write(line + "\r\n"); const [c, t] = await expect(); if (ok.indexOf(c) < 0) throw new Error("smtp " + c + " " + t.slice(0, 80)); return t; };
+    const run = async () => {
+      let [c] = await expect(); if (c !== 220) throw new Error("greeting " + c);
+      await cmd("EHLO tilchi.local", [250]);
+      if (!SM.secure && SM.port !== 25) {
+        await cmd("STARTTLS", [220]);
+        sock.removeListener("data", onData);
+        const t2 = tls.connect({ socket: sock, servername: SM.host }); sock = t2; t2.on("data", onData); t2.on("error", fail);
+        await new Promise((r) => t2.once("secureConnect", r));
+        await cmd("EHLO tilchi.local", [250]);
+      }
+      await cmd("AUTH LOGIN", [334]); await cmd(b64(SM.user), [334]); await cmd(b64(SM.pass), [235]);
+      const from = SM.from || SM.user;
+      await cmd("MAIL FROM:<" + SM.user + ">", [250]); await cmd("RCPT TO:<" + to + ">", [250, 251]); await cmd("DATA", [354]);
+      const body = ["From: Tilchi <" + from.replace(/[<>\r\n]/g, "") + ">", "To: <" + to + ">", "Subject: =?UTF-8?B?" + b64(subject) + "?=", "MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "", (b64(text).match(/.{1,76}/g) || []).join("\r\n")].join("\r\n");
+      await cmd(body + "\r\n.", [250]);
+      try { sock.write("QUIT\r\n"); } catch (x) {}
+      finish();
+    };
+    const onConnect = () => { sock.on("data", onData); run().catch(fail); };
+    sock = SM.secure ? tls.connect({ host: SM.host, port: SM.port, servername: SM.host }, onConnect) : net.connect({ host: SM.host, port: SM.port }, onConnect);
+    sock.on("error", fail);
+  });
+}
+const codes = new Map(), codeHits = new Map();
+const hcode = (em, c) => crypto.createHash("sha256").update(em + ":" + c).digest("hex");
+function codeApi(act, d, ip, res) {
+  if (act === "status") return send(res, 200, JSON.stringify({ mail: mailOn() }));
+  if (!mailOn()) return send(res, 503, '{"error":"mail_off"}');
+  const em = str(d.email, 120).trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return send(res, 400, '{"error":"email"}');
+  if (act === "send") {
+    const now = Date.now(), h = codeHits.get(ip) || [], hh = h.filter((t) => now - t < 3600000);
+    if (hh.length >= 12) return send(res, 429, '{"error":"limit"}');
+    const old = codes.get(em);
+    if (old && now - old.at < 45000) return send(res, 429, JSON.stringify({ error: "wait", s: Math.ceil((45000 - (now - old.at)) / 1000) }));
+    if (old && old.n >= 5 && now - old.first < 3600000) return send(res, 429, '{"error":"limit"}');
+    const code = String(crypto.randomInt(100000, 1000000));
+    codes.set(em, { h: hcode(em, code), exp: now + 600000, tries: 0, at: now, n: (old && now - old.first < 3600000 ? old.n : 0) + 1, first: old && now - old.first < 3600000 ? old.first : now });
+    if (codes.size > 5000) codes.clear();
+    hh.push(now); codeHits.set(ip, hh); if (codeHits.size > 5000) codeHits.clear();
+    const nm = str(d.name, 40).replace(/[<>\r\n]/g, "");
+    return smtpSend(em, "Tilchi tasdiqlash kodi: " + code, (nm ? "Salom, " + nm + "!\n\n" : "Salom!\n\n") + "Tilchi uchun tasdiqlash kodingiz: " + code + "\n\nKod 10 daqiqa amal qiladi. Agar siz ro‘yxatdan o‘tmagan bo‘lsangiz, bu xatni e’tiborsiz qoldiring.")
+      .then(() => send(res, 200, '{"ok":1}'))
+      .catch((e) => { codes.delete(em); console.log("smtp xato:", e.message); send(res, 502, '{"error":"smtp"}'); });
+  }
+  if (act === "verify") {
+    const c = codes.get(em), code = str(d.code, 10).replace(/\D/g, "");
+    if (!c || Date.now() > c.exp) return send(res, 400, '{"error":"expired"}');
+    if (++c.tries > 5) { codes.delete(em); return send(res, 429, '{"error":"tries"}'); }
+    if (c.h !== hcode(em, code)) return send(res, 400, '{"error":"bad"}');
+    codes.delete(em);
+    return send(res, 200, '{"ok":1}');
+  }
+  send(res, 404, "{}");
+}
+
 http.createServer((req, res) => {
   const ip = req.socket.remoteAddress, url = new URL(req.url, "http://x");
   if (req.method === "OPTIONS") { res.writeHead(204, { ...CORS, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400" }); return res.end(); }
@@ -192,6 +273,11 @@ http.createServer((req, res) => {
     }).on("error", () => send(res, 502, '{"items":[]}')).on("timeout", function () { this.destroy(); });
     return;
   }
+  if (url.pathname.startsWith("/api/code/")) {
+    const act = url.pathname.slice(10), cip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || ip;
+    if (req.method === "GET" && act === "status") return codeApi("status", {}, cip, res);
+    if (req.method === "POST") return readBody(req, res, (d) => codeApi(act, d, cip, res));
+  }
   if (url.pathname.startsWith("/api/duel/") && req.method === "POST") {
     if (limited(ip, 600)) return send(res, 429, '{"error":"limit"}');
     return readBody(req, res, (d) => { const me = auth(d); if (!me) return send(res, 401, '{"error":"auth"}'); duel(url.pathname.slice(10), me, d, res); });
@@ -210,7 +296,7 @@ http.createServer((req, res) => {
   }
   if (url.pathname === "/api/sync" && req.method === "POST") {
     if (limited(ip, 40)) return send(res, 429, '{"error":"limit"}');
-    let b = ""; req.on("data", (c) => { b += c; if (b.length > 20000) req.destroy(); });
+    let b = ""; req.on("data", (c) => { b += c; if (b.length > 40000) req.destroy(); });
     req.on("end", () => {
       let d; try { d = JSON.parse(b); } catch (e) { return send(res, 400, '{"error":"json"}'); }
       const un = str(d.un, 40).trim(), tk = str(d.tk, 80);
@@ -251,5 +337,5 @@ http.createServer((req, res) => {
   if (req.method === "GET" && f) {
     return fs.readFile(path.join(__dirname, f), (err, data) => err ? send(res, 404, "Topilmadi", "text/plain") : send(res, 200, data, MIME[path.extname(f)] || "application/octet-stream"));
   }
-  send(res, 404, "Topildi", "text/plain");
+  send(res, 404, "Topilmadi", "text/plain");
 }).listen(PORT, () => console.log("Tilchi: http://localhost:" + PORT));
