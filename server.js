@@ -20,6 +20,7 @@ let chats = {};
 try { chats = JSON.parse(fs.readFileSync(CDB, "utf8")); } catch (e) {}
 let duels = [];
 try { duels = JSON.parse(fs.readFileSync(DDB, "utf8")); } catch (e) {}
+try { duels = JSON.parse(fs.https://tilchi-platform.vercel.app/#akbar-3r8q
 let dirtyD = false;
 const byUser = new Map(); // un -> Set(thread keys)
 const tkey = (a, b) => (a < b ? a + "\u0001" + b : b + "\u0001" + a);
